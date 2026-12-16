@@ -251,5 +251,4 @@ Some versions are pinned for a reason and should not be bumped casually:
 
 ## License
 
-Not yet declared. Add a `LICENSE` file before publishing if you intend to make
-this open source.
+[MIT](LICENSE) © 2026 飞羽凌空 (laipengfeide)
