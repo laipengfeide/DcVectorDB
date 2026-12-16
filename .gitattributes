@@ -1,0 +1,36 @@
+# Normalize line endings: always store LF in the repository.
+* text=auto eol=lf
+
+# Source
+*.rs      text
+*.ts      text
+*.tsx     text
+*.css     text
+*.html    text
+*.json    text
+*.toml    text
+*.md      text
+*.yml     text
+*.yaml    text
+*.sh      text eol=lf
+
+# Windows scripts keep CRLF so cmd.exe parses them correctly.
+*.bat     text eol=crlf
+*.cmd     text eol=crlf
+*.ps1     text eol=crlf
+
+# Lockfiles: treat as text but never merge automatically.
+package-lock.json  text
+Cargo.lock         text
+
+# Binary assets — never diff, never convert.
+*.png     binary
+*.jpg     binary
+*.jpeg    binary
+*.ico     binary
+*.webp    binary
+*.exe     binary
+*.dll     binary
+*.pdb     binary
+*.woff    binary
+*.woff2   binary
