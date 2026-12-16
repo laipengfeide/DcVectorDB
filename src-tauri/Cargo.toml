@@ -1,0 +1,43 @@
+[package]
+name = "dcvectordb"
+version = "0.1.0"
+description = "Unified Vector Database Management Console"
+authors = ["DcVectorDB Contributors"]
+edition = "2021"
+
+[lib]
+name = "dcvectordb_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "=2.5.5", features = [] }
+
+[dependencies]
+tauri = { version = "=2.10.0", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
+thiserror = "1"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+parking_lot = "0.12"
+dashmap = "6"
+
+reqwest = { version = "0.12", features = ["json", "blocking"] }
+
+# 本地文本嵌入（离线可用）。只启用 ONNX 后端，不带图像模型，控制体积。
+# 6.1.0 对应 ort 2.0.0-rc.13（MSRV 1.88），与本机 rustc 1.89 兼容；
+# 更新的 7.x 需要 ort rc.15（MSRV 1.92）会编译失败。
+fastembed = { version = "=6.1.0", default-features = false, features = [
+    "ort-download-binaries-native-tls",
+    "hf-hub-native-tls",
+] }
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[profile.release]
+opt-level = 3
+lto = true

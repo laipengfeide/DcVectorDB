@@ -1,0 +1,29 @@
+# Rust / Tauri build output
+target/
+src-tauri/target/
+src-tauri/gen/
+
+# Node
+node_modules/
+dist/
+.vite/
+
+# Local build artifacts (never commit binaries)
+*.exe
+*.msi
+*.dmg
+*.AppImage
+*.deb
+
+# Tooling / editor
+.screenshots/
+.trae-html-share-packages/
+.vscode/
+.idea/
+
+# Env & logs
+.env
+.env.local
+*.log
+.DS_Store
+Thumbs.db
