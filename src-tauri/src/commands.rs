@@ -250,6 +250,14 @@ pub async fn prepare_embedding_model(
     Ok(info)
 }
 
+/// 首次下载模型的进度，前端轮询它显示百分比。
+#[tauri::command]
+pub fn model_download_progress(
+    state: State<'_, AppState>,
+) -> CmdResult<crate::embedding::ModelDownloadProgress> {
+    Ok(state.embedding_service()?.progress())
+}
+
 /// 把文本转换为向量（纯本地计算）。
 #[tauri::command]
 pub async fn embed_text(
@@ -417,6 +425,7 @@ pub fn run() {
             get_storage_path,
             list_embedding_models,
             prepare_embedding_model,
+            model_download_progress,
             embed_text,
             ingest_texts,
         ])

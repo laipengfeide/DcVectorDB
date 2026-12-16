@@ -5,6 +5,8 @@ import SearchPage from "./pages/Search";
 import IngestPage from "./pages/Ingest";
 import SettingsPage from "./pages/Settings";
 import { useI18n } from "./i18n";
+import { listConnections } from "./api";
+import type { ConnectionConfig } from "./types";
 import appIcon from "./assets/app-icon.png";
 
 type View = "connections" | "audit" | "search" | "ingest" | "settings";
@@ -31,6 +33,17 @@ export default function App() {
 
   // 导入完成后跳到语义查询页，并聚焦到刚写入的集合。
   const [focusCollection, setFocusCollection] = useState<string | null>(null);
+
+  // 顶栏要显示「已连接」的是哪一条连接，需要名称而不是内部 id。
+  // 连接可能在连接管理页被新建/改名/删除，所以每次切换页面都重新拉一次。
+  const [conns, setConns] = useState<ConnectionConfig[]>([]);
+  useEffect(() => {
+    listConnections()
+      .then(setConns)
+      .catch(() => {});
+  }, [view]);
+
+  const activeConn = conns.find((c) => c.id === activeConnId);
 
   const headerKey: Record<View, string> = {
     connections: "connections",
@@ -96,9 +109,21 @@ export default function App() {
             {t(`header.${hk}.sub`)}
           </span>
           {activeConnId && view !== "connections" && (
-            <div className="connected-info" style={{ marginLeft: "auto" }}>
+            <div
+              className="connected-info"
+              style={{ marginLeft: "auto" }}
+              title={
+                activeConn
+                  ? `${activeConn.adapter} · ${activeConn.uri}`
+                  : activeConnId
+              }
+            >
               <span className="dot dot-ok" />
-              <span>{t("header.connected", { id: activeConnId })}</span>
+              <span>
+                {t("header.connected", {
+                  name: activeConn?.name || activeConnId,
+                })}
+              </span>
             </div>
           )}
         </header>

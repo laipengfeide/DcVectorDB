@@ -20,6 +20,7 @@ import type {
   DistanceMetric,
   EmbeddingModelInfo,
   IngestReport,
+  ModelDownloadProgress,
 } from "./types";
 
 // ── Adapters ────────────────────────────────────────────
@@ -134,6 +135,10 @@ export const prepareEmbeddingModel = (model: string, endpoint?: string) =>
 
 export const embedText = (text: string, model: string, endpoint?: string) =>
   invoke<number[]>("embed_text", { text, model, endpoint });
+
+/** 首次下载模型的进度，配合轮询显示百分比。 */
+export const getModelDownloadProgress = () =>
+  invoke<ModelDownloadProgress>("model_download_progress");
 
 /** 批量导入文本：本地向量化后写入集合，集合不存在则按模型维度自动创建。 */
 export const ingestTexts = (

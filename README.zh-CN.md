@@ -36,9 +36,9 @@ DcVectorDB 就是把这一层暴露出来：
 
 | 适配器 | URI 格式 | 鉴权 | 协议 |
 |---|---|---|---|
-| ChromaDB | `http://localhost:8000` | 可选 `API Key` | REST v1 |
+| ChromaDB | `http://localhost:8000` | 可选 `API Key` | REST v1/v2（自动探测，误填 `/api/v1` 会自动剥离） |
 | Qdrant | `http://localhost:6333` | 可选 `api-key` | REST（**无 `/v1` 前缀**，误填会自动剥离） |
-| Milvus | `http://localhost:9091` | 可选 | REST Gateway v2 |
+| Milvus | `http://localhost:9091` | 可选 | REST Gateway v2（误填 `/v2/vectordb` 会自动剥离） |
 | pgvector | `http://localhost:8080` | 可选 | 轻量 REST 桥（PostgREST 风格） |
 
 ## 本地嵌入模型
@@ -58,9 +58,12 @@ DcVectorDB 就是把这一层暴露出来：
 2. 集合中的向量必须由**同一个模型**生成。换模型等于要重新导入数据。
 3. 语言要匹配。中文模型查英文文本（或反之）召回质量会明显下降。
 
-若无法访问 `huggingface.co`，可在 **设置 → 模型下载镜像** 填写
-`https://hf-mirror.com`。下载逻辑是自己实现的（没有交给 `hf-hub`），因为
-`hf-hub` 对接该镜像会报 `Header Content-Range is missing` 而直接失败。
+模型下载默认**自动多源回退**：`huggingface.co` → `hf-mirror.com` →
+`ModelScope（魔搭）`，单个源失败会自动换下一个，源内遇到 429/断流会退避重试，
+文件按 `Content-Length` 校验完整性。国内网络下无需任何配置即可下载；若想强制
+指定来源，在 **设置 → 模型下载镜像** 填写地址即可（填写后只从该地址下载）。
+下载逻辑是自己实现的（没有交给 `hf-hub`），因为 `hf-hub` 对接镜像会报
+`Header Content-Range is missing` 而直接失败。
 
 ## 架构
 

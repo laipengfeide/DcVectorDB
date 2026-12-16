@@ -40,9 +40,9 @@ DcVectorDB exposes that layer:
 
 | Adapter | URI format | Auth | Protocol |
 |---|---|---|---|
-| ChromaDB | `http://localhost:8000` | optional `API key` | REST v1 |
+| ChromaDB | `http://localhost:8000` | optional `API key` | REST v1/v2 (auto-detected; a pasted `/api/v1` is stripped) |
 | Qdrant | `http://localhost:6333` | optional `api-key` | REST (no `/v1` prefix — a mistakenly added `/v1` is stripped) |
-| Milvus | `http://localhost:9091` | optional | REST Gateway v2 |
+| Milvus | `http://localhost:9091` | optional | REST Gateway v2 (a pasted `/v2/vectordb` is stripped) |
 | pgvector | `http://localhost:8080` | optional | small REST bridge (PostgREST-style) |
 
 ## Local embedding models
@@ -65,10 +65,14 @@ are downloaded once into the app data directory and then work fully offline.
 3. Match the language. A Chinese model on English text retrieves noticeably
    worse, and vice versa.
 
-If `huggingface.co` is unreachable, set a mirror such as
-`https://hf-mirror.com` in **Settings → Model download mirror**. The downloader
-is implemented in-house (rather than delegating to `hf-hub`) because `hf-hub`
-fails against that mirror with `Header Content-Range is missing`.
+Model downloads fall back automatically across sources:
+`huggingface.co` → `hf-mirror.com` → `ModelScope`. A failing source is skipped,
+429s and truncated transfers are retried with backoff, and every file is checked
+against its `Content-Length`. No configuration is needed on networks where
+HuggingFace is unreachable; to force a single source, set it in
+**Settings → Model download mirror**. The downloader is implemented in-house
+(rather than delegating to `hf-hub`) because `hf-hub` fails against mirrors with
+`Header Content-Range is missing`.
 
 ## Architecture
 

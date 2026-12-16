@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { ingestTexts, listConnections, listEmbeddingModels } from "../api";
 import type { ConnectionConfig, EmbeddingModelInfo, IngestReport } from "../types";
 import { useI18n } from "../i18n";
+import { useModelDownload } from "../useModelDownload";
 
 interface Props {
   connectionId: string | null;
@@ -21,6 +22,12 @@ export default function IngestPage({ connectionId, onPick, onImported }: Props) 
   const [stage, setStage] = useState<string | null>(null);
   const [report, setReport] = useState<IngestReport | null>(null);
   const [err, setErr] = useState<string | null>(null);
+
+  // 首次导入会先下载模型，这里把百分比显示到按钮上。
+  const download = useModelDownload(running);
+  const stageText = download
+    ? `${t("ingest.loadingModel")} ${download.percent}%`
+    : stage ?? t("ingest.running");
 
   useEffect(() => {
     listConnections().then(setConns).catch(() => {});
@@ -156,7 +163,7 @@ export default function IngestPage({ connectionId, onPick, onImported }: Props) 
         </div>
 
         <button className="btn btn-primary" onClick={run} disabled={running}>
-          {running ? (stage ?? t("ingest.running")) : t("ingest.run")}
+          {running ? stageText : t("ingest.run")}
         </button>
       </div>
     </div>

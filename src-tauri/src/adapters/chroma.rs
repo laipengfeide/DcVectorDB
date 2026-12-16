@@ -1,6 +1,17 @@
-//! ChromaDB adapter — talks to the official HTTP API (v1).
+//! ChromaDB adapter — supports both the v2 API (Chroma 0.6+/1.x) and the
+//! legacy v1 API (<= 0.5), negotiated automatically at connect time.
 //!
-//! Docs: <https://docs.trychroma.com/api-reference>
+//! Chroma 1.0 removed v1 entirely, answering `/api/v1/*` with
+//! `{"error":"Unimplemented","message":"The v1 API is deprecated..."}`.
+//!
+//! Differences that matter:
+//! - v2 paths are `/api/v2/tenants/{tenant}/databases/{database}/collections`
+//! - v2 collection-scoped operations address collections by **id**, not name
+//!   (names return 400), except `DELETE`, which takes the **name**
+//! - v2 expresses distance via `configuration.hnsw.space` instead of the
+//!   `hnsw:space` metadata key
+//!
+//! Docs: <https://docs.trychroma.com/reference>
 
 use crate::adapter::{AdapterError, AdapterFactory, VectorAdapter};
 use crate::capabilities::AdapterCapabilities;
@@ -11,8 +22,21 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::sync::OnceCell;
 
 pub struct ChromaFactory;
+
+/// Users often paste a full API URL (`http://host:8000/api/v1`). Strip the
+/// version suffix so path building is identical in both api modes.
+fn normalize_base(uri: &str) -> String {
+    let trimmed = uri.trim().trim_end_matches('/');
+    for suffix in ["/api/v2", "/api/v1", "/v2", "/v1"] {
+        if let Some(stripped) = trimmed.strip_suffix(suffix) {
+            return stripped.trim_end_matches('/').to_string();
+        }
+    }
+    trimmed.to_string()
+}
 
 #[async_trait]
 impl AdapterFactory for ChromaFactory {
@@ -31,34 +55,200 @@ impl AdapterFactory for ChromaFactory {
             .build()
             .map_err(|e| AdapterError::ConnectionFailed(e.to_string()))?;
         Ok(Arc::new(ChromaAdapter {
-            base_url: config.uri.trim_end_matches('/').to_string(),
+            base_url: normalize_base(&config.uri),
             api_key: config.api_key.clone(),
+            tenant: "default_tenant".to_string(),
             database: config
                 .database
                 .clone()
-                .unwrap_or_else(|| "default".to_string()),
+                .unwrap_or_else(|| "default_database".to_string()),
             client,
+            mode: OnceCell::new(),
+            coll_ids: parking_lot::RwLock::new(HashMap::new()),
         }))
     }
+}
+
+/// Which Chroma HTTP API the server speaks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ApiMode {
+    V1,
+    V2,
 }
 
 pub struct ChromaAdapter {
     base_url: String,
     api_key: Option<String>,
+    tenant: String,
     database: String,
     client: reqwest::Client,
+    mode: OnceCell<ApiMode>,
+    /// collection name -> collection id, filled lazily from `list` (v2 only)
+    coll_ids: parking_lot::RwLock<HashMap<String, String>>,
 }
 
 impl ChromaAdapter {
-    fn url(&self, path: &str) -> String {
-        format!("{}/api/v1/{}", self.base_url, path.trim_start_matches('/'))
-    }
-
     fn auth(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         if let Some(k) = &self.api_key {
             req = req.header("X-Api-Key", k);
         }
         req
+    }
+
+    fn v1_url(&self, path: &str) -> String {
+        format!("{}/api/v1/{}", self.base_url, path.trim_start_matches('/'))
+    }
+
+    fn v2_root(&self) -> String {
+        format!(
+            "{}/api/v2/tenants/{}/databases/{}",
+            self.base_url, self.tenant, self.database
+        )
+    }
+
+    /// Probe `/api/v2/heartbeat` once; fall back to v1 for older servers.
+    async fn mode(&self) -> ApiMode {
+        *self
+            .mode
+            .get_or_init(|| async {
+                let v2 = format!("{}/api/v2/heartbeat", self.base_url);
+                if let Ok(r) = self.auth(self.client.get(&v2)).send().await {
+                    if r.status().is_success() {
+                        return ApiMode::V2;
+                    }
+                }
+                let v1 = self.v1_url("heartbeat");
+                if let Ok(r) = self.auth(self.client.get(&v1)).send().await {
+                    if r.status().is_success() {
+                        return ApiMode::V1;
+                    }
+                }
+                // Neither answered: assume modern and let the real error surface.
+                ApiMode::V2
+            })
+            .await
+    }
+
+    /// URL of the collection *list* endpoint (also used for create).
+    async fn collections_url(&self) -> String {
+        match self.mode().await {
+            ApiMode::V2 => format!("{}/collections", self.v2_root()),
+            ApiMode::V1 => self.v1_url(&format!(
+                "collections?tenant={}&database={}",
+                self.tenant, self.database
+            )),
+        }
+    }
+
+    /// Resolve a collection name to the id expected by v2 paths.
+    async fn coll_id(&self, name: &str) -> Result<String, AdapterError> {
+        if let Some(id) = self.coll_ids.read().get(name) {
+            return Ok(id.clone());
+        }
+        self.refresh_coll_ids().await?;
+        self.coll_ids
+            .read()
+            .get(name)
+            .cloned()
+            .ok_or_else(|| AdapterError::CollectionNotFound(name.to_string()))
+    }
+
+    async fn refresh_coll_ids(&self) -> Result<(), AdapterError> {
+        let url = self.collections_url().await;
+        let resp = self
+            .auth(self.client.get(url))
+            .send()
+            .await
+            .map_err(|e| AdapterError::ConnectionFailed(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(AdapterError::Backend(format!(
+                "{} {}",
+                resp.status(),
+                resp.text().await.unwrap_or_default()
+            )));
+        }
+        let data: Vec<Value> = resp
+            .json()
+            .await
+            .map_err(|e| AdapterError::Backend(e.to_string()))?;
+        let mut map = self.coll_ids.write();
+        map.clear();
+        for v in data {
+            if let (Some(name), Some(id)) = (v["name"].as_str(), v["id"].as_str()) {
+                map.insert(name.to_string(), id.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// URL for an operation scoped to a single collection, e.g. `query`.
+    async fn scoped_url(&self, collection: &str, action: &str) -> Result<String, AdapterError> {
+        match self.mode().await {
+            ApiMode::V2 => {
+                let id = self.coll_id(collection).await?;
+                Ok(format!("{}/collections/{}/{}", self.v2_root(), id, action))
+            }
+            ApiMode::V1 => Ok(self.v1_url(&format!(
+                "collections/{}/{}?tenant={}&database={}",
+                collection, action, self.tenant, self.database
+            ))),
+        }
+    }
+
+    /// Chroma reports a distance; the console shows similarity.
+    fn metric_space(metric: Option<DistanceMetric>) -> &'static str {
+        match metric {
+            Some(DistanceMetric::Euclidean) => "l2",
+            Some(DistanceMetric::DotProduct) => "ip",
+            _ => "cosine",
+        }
+    }
+
+    fn parse_metric(v: &Value) -> DistanceMetric {
+        let space = v["configuration_json"]["hnsw"]["space"]
+            .as_str()
+            .or_else(|| v["metadata"]["hnsw:space"].as_str())
+            .unwrap_or("cosine");
+        match space {
+            "l2" => DistanceMetric::Euclidean,
+            "ip" => DistanceMetric::DotProduct,
+            _ => DistanceMetric::Cosine,
+        }
+    }
+
+    /// Server version, reported verbatim by `/api/v2/version` (a JSON string).
+    async fn fetch_version(&self) -> Option<String> {
+        let url = format!("{}/api/v2/version", self.base_url);
+        let resp = self.auth(self.client.get(&url)).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let v: Value = resp.json().await.ok()?;
+        v.as_str().map(String::from)
+    }
+
+    /// Vector count of one collection. `/count` returns a bare number, not JSON.
+    async fn count_of(&self, collection: &str) -> Result<u64, AdapterError> {
+        let url = self.scoped_url(collection, "count").await?;
+        let resp = self
+            .auth(self.client.get(url))
+            .send()
+            .await
+            .map_err(|e| AdapterError::ConnectionFailed(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(AdapterError::Backend(format!(
+                "{} {}",
+                resp.status(),
+                resp.text().await.unwrap_or_default()
+            )));
+        }
+        Ok(resp
+            .text()
+            .await
+            .unwrap_or_default()
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0))
     }
 
     /// Convert our generic filter expression into Chroma's
@@ -135,23 +325,36 @@ impl VectorAdapter for ChromaAdapter {
 
     async fn health_check(&self) -> Result<HealthCheck, AdapterError> {
         let start = Instant::now();
-        let req = self.auth(self.client.get(self.url("heartbeat")));
-        match req.send().await {
+        let mode = self.mode().await;
+        let url = match mode {
+            ApiMode::V2 => format!("{}/api/v2/heartbeat", self.base_url),
+            ApiMode::V1 => self.v1_url("heartbeat"),
+        };
+        match self.auth(self.client.get(&url)).send().await {
             Ok(r) => {
                 let latency = start.elapsed().as_millis() as u64;
                 if r.status().is_success() {
+                    let version = if mode == ApiMode::V2 {
+                        self.fetch_version().await
+                    } else {
+                        None
+                    };
                     Ok(HealthCheck {
                         ok: true,
                         latency_ms: latency,
-                        version: None,
-                        message: None,
+                        version,
+                        message: Some(format!("api v{}", if mode == ApiMode::V2 { 2 } else { 1 })),
                     })
                 } else {
                     Ok(HealthCheck {
                         ok: false,
                         latency_ms: latency,
                         version: None,
-                        message: Some(r.status().to_string()),
+                        message: Some(format!(
+                            "{} {}",
+                            r.status(),
+                            r.text().await.unwrap_or_default()
+                        )),
                     })
                 }
             }
@@ -160,10 +363,7 @@ impl VectorAdapter for ChromaAdapter {
     }
 
     async fn list_collections(&self) -> Result<Vec<Collection>, AdapterError> {
-        let url = self.url(&format!(
-            "collections?tenant=default_tenant&database={}",
-            self.database
-        ));
+        let url = self.collections_url().await;
         let req = self.auth(self.client.get(url));
         let resp = req
             .send()
@@ -177,7 +377,19 @@ impl VectorAdapter for ChromaAdapter {
             )));
         }
         let data: Vec<Value> = resp.json().await.map_err(|e| AdapterError::Backend(e.to_string()))?;
-        let collections = data
+
+        // Keep the name -> id cache warm; v2 paths need ids.
+        {
+            let mut ids = self.coll_ids.write();
+            ids.clear();
+            for v in &data {
+                if let (Some(name), Some(id)) = (v["name"].as_str(), v["id"].as_str()) {
+                    ids.insert(name.to_string(), id.to_string());
+                }
+            }
+        }
+
+        let mut collections: Vec<Collection> = data
             .into_iter()
             .map(|v| {
                 let name = v["name"].as_str().unwrap_or("").to_string();
@@ -187,8 +399,12 @@ impl VectorAdapter for ChromaAdapter {
                     id,
                     name,
                     description: v["metadata"]["description"].as_str().map(String::from),
-                    vector_dimension: None,
-                    distance_metric: DistanceMetric::Cosine,
+                    // v2 reports the dimension directly; v1 does not.
+                    vector_dimension: v["dimension"]
+                        .as_u64()
+                        .map(|d| d as u32)
+                        .filter(|d| *d > 0),
+                    distance_metric: Self::parse_metric(&v),
                     vector_count: count,
                     created_at: None,
                     updated_at: None,
@@ -196,6 +412,16 @@ impl VectorAdapter for ChromaAdapter {
                 }
             })
             .collect();
+
+        // The v2 list payload no longer carries `count`; ask per collection so
+        // the audit view shows real sizes instead of zeroes.
+        if self.mode().await == ApiMode::V2 {
+            for c in collections.iter_mut() {
+                if let Ok(n) = self.count_of(&c.name).await {
+                    c.vector_count = n;
+                }
+            }
+        }
         Ok(collections)
     }
 
@@ -205,25 +431,27 @@ impl VectorAdapter for ChromaAdapter {
         dimension: Option<u32>,
         metric: Option<DistanceMetric>,
     ) -> Result<Collection, AdapterError> {
-        let mut metadata = HashMap::new();
-        if let Some(m) = metric {
-            let v = match m {
-                DistanceMetric::Cosine => "cosine",
-                DistanceMetric::Euclidean => "l2",
-                DistanceMetric::DotProduct => "ip",
-                _ => "cosine",
-            };
-            metadata.insert("hnsw:space".to_string(), Value::String(v.to_string()));
-        }
-        let body = json!({
-            "name": name,
-            "get_or_create": false,
-            "metadata": metadata,
-        });
-        let url = self.url(&format!(
-            "collections?tenant=default_tenant&database={}",
-            self.database
-        ));
+        let space = Self::metric_space(metric);
+        // v2 moved the distance setting from the `hnsw:space` metadata key to
+        // `configuration.hnsw.space`. Send it explicitly in both modes so the
+        // server never silently falls back to its default (l2).
+        let body = match self.mode().await {
+            ApiMode::V2 => json!({
+                "name": name,
+                "get_or_create": false,
+                "configuration": { "hnsw": { "space": space } },
+            }),
+            ApiMode::V1 => {
+                let mut metadata = HashMap::new();
+                metadata.insert("hnsw:space".to_string(), Value::String(space.to_string()));
+                json!({
+                    "name": name,
+                    "get_or_create": false,
+                    "metadata": metadata,
+                })
+            }
+        };
+        let url = self.collections_url().await;
         let resp = self
             .auth(self.client.post(url).json(&body))
             .send()
@@ -238,8 +466,11 @@ impl VectorAdapter for ChromaAdapter {
             return Err(AdapterError::Backend(format!("{code} {text}")));
         }
         let v: Value = resp.json().await.map_err(|e| AdapterError::Backend(e.to_string()))?;
+        let id = v["id"].as_str().unwrap_or(name).to_string();
+        // Freshly created collections need an id for every later v2 call.
+        self.coll_ids.write().insert(name.to_string(), id.clone());
         Ok(Collection {
-            id: v["id"].as_str().unwrap_or(name).to_string(),
+            id,
             name: name.to_string(),
             description: None,
             vector_dimension: dimension,
@@ -252,62 +483,89 @@ impl VectorAdapter for ChromaAdapter {
     }
 
     async fn delete_collection(&self, name: &str) -> Result<(), AdapterError> {
-        let url = self.url(&format!(
-            "collections/{}?tenant=default_tenant&database={}",
-            name, self.database
-        ));
+        // v2 deletes collections by **name**; passing the id returns 404.
+        let url = match self.mode().await {
+            ApiMode::V2 => format!("{}/collections/{}", self.v2_root(), name),
+            ApiMode::V1 => self.v1_url(&format!(
+                "collections/{}?tenant={}&database={}",
+                name, self.tenant, self.database
+            )),
+        };
         let resp = self
             .auth(self.client.delete(url))
             .send()
             .await
             .map_err(|e| AdapterError::ConnectionFailed(e.to_string()))?;
         if !resp.status().is_success() {
+            if resp.status() == 404 {
+                return Err(AdapterError::CollectionNotFound(name.to_string()));
+            }
             return Err(AdapterError::Backend(format!(
                 "{} {}",
                 resp.status(),
                 resp.text().await.unwrap_or_default()
             )));
         }
+        self.coll_ids.write().remove(name);
         Ok(())
     }
 
     async fn get_collection(&self, name: &str) -> Result<Collection, AdapterError> {
-        let url = self.url(&format!(
-            "collections/{}?tenant=default_tenant&database={}",
-            name, self.database
-        ));
-        let resp = self
-            .auth(self.client.get(url))
-            .send()
-            .await
-            .map_err(|e| AdapterError::ConnectionFailed(e.to_string()))?;
-        if resp.status() == 404 {
-            return Err(AdapterError::CollectionNotFound(name.to_string()));
+        match self.mode().await {
+            // v2 has no "get one by name" endpoint; list and match instead.
+            ApiMode::V2 => {
+                let found = self
+                    .list_collections()
+                    .await?
+                    .into_iter()
+                    .find(|c| c.name == name)
+                    .ok_or_else(|| AdapterError::CollectionNotFound(name.to_string()))?;
+                let count = self.count_of(name).await.unwrap_or(found.vector_count);
+                Ok(Collection {
+                    vector_count: count,
+                    ..found
+                })
+            }
+            ApiMode::V1 => {
+                let url = self.v1_url(&format!(
+                    "collections/{}?tenant={}&database={}",
+                    name, self.tenant, self.database
+                ));
+                let resp = self
+                    .auth(self.client.get(url))
+                    .send()
+                    .await
+                    .map_err(|e| AdapterError::ConnectionFailed(e.to_string()))?;
+                if resp.status() == 404 {
+                    return Err(AdapterError::CollectionNotFound(name.to_string()));
+                }
+                if !resp.status().is_success() {
+                    return Err(AdapterError::Backend(format!(
+                        "{} {}",
+                        resp.status(),
+                        resp.text().await.unwrap_or_default()
+                    )));
+                }
+                let v: Value = resp
+                    .json()
+                    .await
+                    .map_err(|e| AdapterError::Backend(e.to_string()))?;
+                Ok(Collection {
+                    id: v["id"].as_str().unwrap_or(name).to_string(),
+                    name: name.to_string(),
+                    description: None,
+                    vector_dimension: v["dimension"]
+                        .as_u64()
+                        .map(|d| d as u32)
+                        .filter(|d| *d > 0),
+                    distance_metric: Self::parse_metric(&v),
+                    vector_count: v["count"].as_u64().unwrap_or(0),
+                    created_at: None,
+                    updated_at: None,
+                    extra: v,
+                })
+            }
         }
-        if !resp.status().is_success() {
-            return Err(AdapterError::Backend(format!(
-                "{} {}",
-                resp.status(),
-                resp.text().await.unwrap_or_default()
-            )));
-        }
-        let v: Value = resp.json().await.map_err(|e| AdapterError::Backend(e.to_string()))?;
-        let metric = v["metadata"]["hnsw:space"].as_str().map(|s| match s {
-            "l2" => DistanceMetric::Euclidean,
-            "ip" => DistanceMetric::DotProduct,
-            _ => DistanceMetric::Cosine,
-        }).unwrap_or(DistanceMetric::Cosine);
-        Ok(Collection {
-            id: v["id"].as_str().unwrap_or(name).to_string(),
-            name: name.to_string(),
-            description: None,
-            vector_dimension: None,
-            distance_metric: metric,
-            vector_count: v["count"].as_u64().unwrap_or(0),
-            created_at: None,
-            updated_at: None,
-            extra: v,
-        })
     }
 
     async fn upsert(
@@ -343,10 +601,7 @@ impl VectorAdapter for ChromaAdapter {
             "documents": documents,
             "metadatas": metadatas,
         });
-        let url = self.url(&format!(
-            "collections/{}/upsert?tenant=default_tenant&database={}",
-            collection, self.database
-        ));
+        let url = self.scoped_url(collection, "upsert").await?;
         let resp = self
             .auth(self.client.post(url).json(&body))
             .send()
@@ -367,12 +622,15 @@ impl VectorAdapter for ChromaAdapter {
         collection: &str,
         id: &VectorId,
     ) -> Result<VectorRecord, AdapterError> {
-        let url = self.url(&format!(
-            "collections/{}/get?ids=[\"{}\"]&include=embeddings,metadatas,documents&tenant=default_tenant&database={}",
-            collection, id, self.database
-        ));
+        // Both api versions accept `POST /get` with a JSON body; v1 also
+        // accepted the query-string form, which broke on ids containing quotes.
+        let url = self.scoped_url(collection, "get").await?;
+        let body = json!({
+            "ids": [id],
+            "include": ["embeddings", "metadatas", "documents"],
+        });
         let resp = self
-            .auth(self.client.get(url))
+            .auth(self.client.post(url).json(&body))
             .send()
             .await
             .map_err(|e| AdapterError::ConnectionFailed(e.to_string()))?;
@@ -422,25 +680,17 @@ impl VectorAdapter for ChromaAdapter {
         pagination: Pagination,
         filter: Option<&FilterExpr>,
     ) -> Result<Page<VectorRecordSummary>, AdapterError> {
-        let include = json!(["metadatas", "documents"]);
-        let where_doc = Value::Null;
-        let mut where_meta = Value::Null;
-        if let Some(f) = filter {
-            // Chroma distinguishes where_document (text) and where (metadata).
-            // We route everything to `where` for now and let adapters be refined.
-            where_meta = Self::to_chroma_filter(f);
-        }
-        let body = json!({
+        let mut body = json!({
             "limit": pagination.limit,
             "offset": pagination.offset,
-            "include": include,
-            "where": where_meta,
-            "where_document": where_doc,
+            "include": ["metadatas", "documents"],
         });
-        let url = self.url(&format!(
-            "collections/{}/get?tenant=default_tenant&database={}",
-            collection, self.database
-        ));
+        if let Some(f) = filter {
+            // Chroma splits text filters (`where_document`) from metadata
+            // filters (`where`); the DSL only addresses metadata today.
+            body["where"] = Self::to_chroma_filter(f);
+        }
+        let url = self.scoped_url(collection, "get").await?;
         let resp = self
             .auth(self.client.post(url).json(&body))
             .send()
@@ -476,10 +726,10 @@ impl VectorAdapter for ChromaAdapter {
             });
         }
 
+        // `/get` does not report a total, so ask `/count` separately.
         let total = self
-            .get_collection(collection)
+            .count_of(collection)
             .await
-            .map(|c| c.vector_count)
             .unwrap_or(items.len() as u64);
 
         Ok(Page {
@@ -496,10 +746,7 @@ impl VectorAdapter for ChromaAdapter {
         ids: Vec<VectorId>,
     ) -> Result<u64, AdapterError> {
         let body = json!({ "ids": ids });
-        let url = self.url(&format!(
-            "collections/{}/delete?tenant=default_tenant&database={}",
-            collection, self.database
-        ));
+        let url = self.scoped_url(collection, "delete").await?;
         let resp = self
             .auth(self.client.post(url).json(&body))
             .send()
@@ -521,10 +768,7 @@ impl VectorAdapter for ChromaAdapter {
         filter: &FilterExpr,
     ) -> Result<u64, AdapterError> {
         let body = json!({ "where": Self::to_chroma_filter(filter) });
-        let url = self.url(&format!(
-            "collections/{}/delete?tenant=default_tenant&database={}",
-            collection, self.database
-        ));
+        let url = self.scoped_url(collection, "delete").await?;
         let resp = self
             .auth(self.client.post(url).json(&body))
             .send()
@@ -562,10 +806,7 @@ impl VectorAdapter for ChromaAdapter {
         if let Some(f) = filter {
             body["where"] = Self::to_chroma_filter(f);
         }
-        let url = self.url(&format!(
-            "collections/{}/query?tenant=default_tenant&database={}",
-            collection, self.database
-        ));
+        let url = self.scoped_url(collection, "query").await?;
         let resp = self
             .auth(self.client.post(url).json(&body))
             .send()

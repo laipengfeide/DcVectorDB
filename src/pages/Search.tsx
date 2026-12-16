@@ -14,6 +14,7 @@ import type {
   SearchResult,
 } from "../types";
 import { useI18n } from "../i18n";
+import { useModelDownload } from "../useModelDownload";
 
 interface Props {
   connectionId: string | null;
@@ -39,6 +40,12 @@ export default function SearchPage({ connectionId, onPick, initialCollection }: 
   const [loading, setLoading] = useState(false);
   const [stage, setStage] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+
+  // 首次搜索会先下载模型，把下载百分比显示到按钮上。
+  const download = useModelDownload(loading);
+  const stageText = download
+    ? `${t("search.loadingModel")} ${download.percent}%`
+    : stage ?? t("search.running");
 
   useEffect(() => {
     listConnections().then(setConns).catch(() => {});
@@ -244,7 +251,7 @@ export default function SearchPage({ connectionId, onPick, initialCollection }: 
 
         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
           <button className="btn btn-primary" onClick={runSearch} disabled={loading || !activeColl}>
-            {loading ? (stage ?? t("search.running")) : t("search.run")}
+            {loading ? stageText : t("search.run")}
           </button>
           {mode === "vector" && (
             <button

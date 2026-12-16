@@ -66,6 +66,15 @@ export interface EmbeddingModelInfo {
   languages: string;
 }
 
+/** 模型下载进度（首次使用时才有意义）。 */
+export interface ModelDownloadProgress {
+  model: string;
+  downloaded: number;
+  total: number;
+  percent: number;
+  active: boolean;
+}
+
 /** 文本导入结果。 */
 export interface IngestReport {
   collection: string;

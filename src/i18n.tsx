@@ -26,7 +26,7 @@ const en: Record<string, string> = {
   "header.ingest.sub": "Vectorize text locally, then write it into a collection",
   "header.settings.title": "Settings",
   "header.settings.sub": "Application preferences",
-  "header.connected": "Connected: {id}",
+  "header.connected": "Connected: {name}",
 
   // ── Connections ────────────────────────────────────────
   "conn.title": "Vector Connections",
@@ -148,7 +148,7 @@ const en: Record<string, string> = {
   "ingest.count": "{n} chunk(s) detected",
   "ingest.run": "▶ Import",
   "ingest.running": "Embedding and writing…",
-  "ingest.loadingModel": "Loading model (first run downloads it)…",
+  "ingest.loadingModel": "Loading model (first run downloads it, may take minutes)…",
   "ingest.done": "Imported {n} chunk(s) into \"{coll}\" · {dim} dims",
   "ingest.createdSuffix": " · collection created",
   "ingest.goSearch": "Go to Search →",
@@ -164,9 +164,9 @@ const en: Record<string, string> = {
     "Saved locally on this machine. Closing the app will not lose your connections.",
   "settings.modelSection": "Local embedding models",
   "settings.modelMirror": "Model download mirror",
-  "settings.modelMirrorPlaceholder": "https://huggingface.co (leave empty for default)",
+  "settings.modelMirrorPlaceholder": "Auto: huggingface.co → hf-mirror.com → ModelScope",
   "settings.modelMirrorHint":
-    "Models are downloaded once, then run fully offline. If HuggingFace is unreachable, use https://hf-mirror.com.",
+    "Models are downloaded once, then run fully offline. Left empty, the downloader tries huggingface.co, then hf-mirror.com, then ModelScope; fill in a URL only to force a specific source.",
   "settings.about": "About",
   "settings.version": "Version",
   "settings.stack": "Stack",
@@ -192,7 +192,7 @@ const zh: Record<string, string> = {
   "header.ingest.sub": "在本机把文本向量化，然后写入集合",
   "header.settings.title": "设置",
   "header.settings.sub": "应用偏好设置",
-  "header.connected": "已连接：{id}",
+  "header.connected": "已连接：{name}",
 
   // ── 连接管理 ───────────────────────────────────────────
   "conn.title": "向量库连接",
@@ -310,7 +310,7 @@ const zh: Record<string, string> = {
   "ingest.count": "已识别 {n} 个文本块",
   "ingest.run": "▶ 开始导入",
   "ingest.running": "正在向量化并写入…",
-  "ingest.loadingModel": "正在加载模型（首次使用需下载）…",
+  "ingest.loadingModel": "正在加载模型（首次使用需下载，可能需要几分钟）…",
   "ingest.done": "已写入 {n} 个文本块到「{coll}」· {dim} 维",
   "ingest.createdSuffix": " · 集合已新建",
   "ingest.goSearch": "去查询 →",
@@ -326,9 +326,9 @@ const zh: Record<string, string> = {
   "settings.storageHint": "仅保存在本机。关闭应用不会丢失连接配置。",
   "settings.modelSection": "本地嵌入模型",
   "settings.modelMirror": "模型下载镜像",
-  "settings.modelMirrorPlaceholder": "https://huggingface.co（留空则用默认）",
+  "settings.modelMirrorPlaceholder": "留空自动依次尝试 huggingface.co → hf-mirror.com → 魔搭",
   "settings.modelMirrorHint":
-    "模型仅首次使用需下载，之后可完全离线。若无法访问 HuggingFace，可填 https://hf-mirror.com。",
+    "模型仅首次使用需下载，之后可完全离线。留空时自动回退：huggingface.co → hf-mirror.com → ModelScope（魔搭）；填写后只从该地址下载。",
   "settings.about": "关于",
   "settings.version": "版本",
   "settings.stack": "技术栈",

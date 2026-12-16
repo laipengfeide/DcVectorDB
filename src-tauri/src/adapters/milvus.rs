@@ -14,6 +14,19 @@ use std::time::Instant;
 
 pub struct MilvusFactory;
 
+/// Milvus' REST gateway lives under `/v2/vectordb`. A pasted URL often already
+/// contains that prefix (or the removed `/api/v1`), so strip known suffixes to
+/// avoid doubling them.
+fn normalize_base(uri: &str) -> String {
+    let trimmed = uri.trim().trim_end_matches('/');
+    for suffix in ["/v2/vectordb", "/api/v1", "/api/v2", "/v2", "/v1"] {
+        if let Some(stripped) = trimmed.strip_suffix(suffix) {
+            return stripped.trim_end_matches('/').to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 #[async_trait]
 impl AdapterFactory for MilvusFactory {
     fn name(&self) -> &'static str {
@@ -31,7 +44,7 @@ impl AdapterFactory for MilvusFactory {
             .build()
             .map_err(|e| AdapterError::ConnectionFailed(e.to_string()))?;
         Ok(Arc::new(MilvusAdapter {
-            base_url: config.uri.trim_end_matches('/').to_string(),
+            base_url: normalize_base(&config.uri),
             token: config.api_key.clone(),
             database: config
                 .database
