@@ -1,6 +1,6 @@
 [package]
 name = "dcvectordb"
-version = "0.1.0"
+version = "1.0.0"
 description = "Unified Vector Database Management Console"
 authors = ["DcVectorDB Contributors"]
 edition = "2021"
