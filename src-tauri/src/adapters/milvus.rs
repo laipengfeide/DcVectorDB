@@ -95,8 +95,69 @@ impl MilvusAdapter {
         req
     }
 
-    /// 解析 REST 响应。Milvus 未启用 HTTP 接口时，9091 只会回纯文本
-    /// `404 page not found`，直接丢 JSON 解析错误会让用户无从下手。
+    /// 把集合载入内存；未 load 的集合无法搜索。
+    async fn load_collection(&self, name: &str) -> Result<(), AdapterError> {
+        let resp = self
+            .auth(
+                self.client
+                    .post(self.url("collections/load"))
+                    .json(&json!({ "collectionName": name })),
+            )
+            .send()
+            .await
+            .map_err(|e| AdapterError::ConnectionFailed(e.to_string()))?;
+        Self::parse(resp).await.map(|_| ())
+    }
+
+    async fn search_once(&self, body: &Value) -> Result<Value, AdapterError> {
+        let resp = self
+            .auth(self.client.post(self.url("entities/search")).json(body))
+            .send()
+            .await
+            .map_err(|e| AdapterError::ConnectionFailed(e.to_string()))?;
+        Self::parse(resp).await
+    }
+
+    /// 把数据刷入存储。Milvus 是近实时的，写完立刻搜索可能什么都查不到，
+    /// 导入完成后调用一次即可让结果立即可见。
+    async fn flush_collection(&self, name: &str) -> Result<(), AdapterError> {
+        let resp = self
+            .auth(
+                self.client
+                    .post(self.url("collections/flush"))
+                    .json(&json!({ "collectionName": name })),
+            )
+            .send()
+            .await
+            .map_err(|e| AdapterError::ConnectionFailed(e.to_string()))?;
+        Self::parse(resp).await.map(|_| ())
+    }
+
+    /// 用 count(*) 取集合内的条目数，describe 本身不返回行数。
+    async fn count_entities(&self, name: &str) -> Result<u64, AdapterError> {
+        let resp = self
+            .auth(
+                self.client
+                    .post(self.url("entities/query"))
+                    .json(&json!({
+                        "collectionName": name,
+                        "filter": "",
+                        "outputFields": ["count(*)"],
+                    })),
+            )
+            .send()
+            .await
+            .map_err(|e| AdapterError::ConnectionFailed(e.to_string()))?;
+        let v = Self::parse(resp).await?;
+        Ok(v["data"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|row| row["count(*)"].as_u64())
+            .unwrap_or(0))
+    }
+
+    /// 解析 REST 响应。Milvus 用 `HTTP 200 + code != 0` 表示业务失败，只看
+    /// 状态码会把「建集合失败」「写入失败」统统当成成功，所以这里必须校验 code。
     async fn parse(resp: reqwest::Response) -> Result<Value, AdapterError> {
         let status = resp.status();
         let text = resp
@@ -110,9 +171,19 @@ impl MilvusAdapter {
                     .to_string(),
             ));
         }
-        serde_json::from_str(&text).map_err(|e| {
+        let v: Value = serde_json::from_str(&text).map_err(|e| {
             AdapterError::Backend(format!("{status} 响应解析失败：{e}；正文：{text}"))
-        })
+        })?;
+        if let Some(code) = v["code"].as_i64() {
+            if code != 0 {
+                let msg = v["message"].as_str().unwrap_or("").trim();
+                return Err(AdapterError::Backend(format!("Milvus {code}: {msg}")));
+            }
+        }
+        if !status.is_success() {
+            return Err(AdapterError::Backend(format!("{status} {text}")));
+        }
+        Ok(v)
     }
 
     /// Convert generic filter tree to Milvus' scalar filter expression
@@ -287,13 +358,20 @@ impl VectorAdapter for MilvusAdapter {
             .await
             .map_err(|e| AdapterError::ConnectionFailed(e.to_string()))?;
         let v: Value = Self::parse(resp).await?;
-        let names: Vec<String> = v["data"]["collectionNames"]
-            .as_array()
-            .map(|v| v.as_slice())
-            .unwrap_or(&[])
-            .iter()
-            .filter_map(|n| n.as_str().map(String::from))
-            .collect();
+        // 2.6 返回 data: ["a","b"]，早期版本返回 data: {"collectionNames":[...]}
+        let names: Vec<String> = match v["data"].as_array() {
+            Some(arr) => arr
+                .iter()
+                .filter_map(|n| n.as_str().map(String::from))
+                .collect(),
+            None => v["data"]["collectionNames"]
+                .as_array()
+                .map(|v| v.as_slice())
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|n| n.as_str().map(String::from))
+                .collect(),
+        };
         let mut out = Vec::with_capacity(names.len());
         for name in names {
             // Fetch each — best effort
@@ -330,12 +408,12 @@ impl VectorAdapter for MilvusAdapter {
         // Minimal schema: id (INT64 or VARCHAR), vector (FLOAT_VECTOR), text/metadata via dynamic fields.
         let schema = json!({
             "autoId": false,
-            "enabledDynamicField": true,
+            "enableDynamicField": true,
             "fields": [
                 {
                     "fieldName": "id",
                     "dataType": "VarChar",
-                    "elementTypeParams": { "maxLength": 65535 },
+                    "elementTypeParams": { "max_length": 65535 },
                     "isPrimary": true
                 },
                 {
@@ -352,7 +430,7 @@ impl VectorAdapter for MilvusAdapter {
                 "metricType": Self::metric_type(metric),
                 "fieldName": "vector",
                 "indexName": "vector_idx",
-                "params": { "indexType": "IVF_FLAT", "nlist": 1024 }
+                "params": { "index_type": "IVF_FLAT", "nlist": 1024 }
             }]
         });
         let resp = self
@@ -360,14 +438,15 @@ impl VectorAdapter for MilvusAdapter {
             .send()
             .await
             .map_err(|e| AdapterError::ConnectionFailed(e.to_string()))?;
-        if !resp.status().is_success() {
-            let v: Value = resp.json().await.unwrap_or(Value::Null);
-            let msg = v["message"].as_str().unwrap_or("");
-            if msg.contains("already exist") {
-                return Err(AdapterError::CollectionAlreadyExists(name.to_string()));
+        match Self::parse(resp).await {
+            Ok(_) => {}
+            Err(AdapterError::Backend(msg)) if msg.contains("already exist") => {
+                return Err(AdapterError::CollectionAlreadyExists(name.to_string()))
             }
-            return Err(AdapterError::Backend(msg.to_string()));
+            Err(e) => return Err(e),
         }
+        // 新建集合默认未 load，先载入内存，否则紧接着的写入/搜索会被拒绝
+        let _ = self.load_collection(name).await;
         Ok(Collection {
             id: name.to_string(),
             name: name.to_string(),
@@ -388,13 +467,7 @@ impl VectorAdapter for MilvusAdapter {
             .send()
             .await
             .map_err(|e| AdapterError::ConnectionFailed(e.to_string()))?;
-        if !resp.status().is_success() {
-            return Err(AdapterError::Backend(format!(
-                "{} {}",
-                resp.status(),
-                resp.text().await.unwrap_or_default()
-            )));
-        }
+        Self::parse(resp).await?;
         Ok(())
     }
 
@@ -410,15 +483,25 @@ impl VectorAdapter for MilvusAdapter {
         }
         let v: Value = Self::parse(resp).await?;
         let schema = &v["data"]["schema"];
-        let dim = schema["fields"]
+        let fields = v["data"]["fields"]
             .as_array()
-            .and_then(|fields| {
-                fields
-                    .iter()
-                    .find(|f| f["fieldName"].as_str() == Some("vector"))
-                    .and_then(|f| f["elementTypeParams"]["dim"].as_u64())
-            })
-            .map(|d| d as u32);
+            .or_else(|| schema["fields"].as_array());
+        let dim = fields
+            .and_then(|fields| fields.iter().find(|f| f["name"].as_str() == Some("vector")))
+            .and_then(|f| {
+                // 新版本把 dim 放在 params: [{key:"dim", value:"3"}]（字符串）
+                if let Some(params) = f["params"].as_array() {
+                    return params
+                        .iter()
+                        .find(|p| p["key"].as_str() == Some("dim"))
+                        .and_then(|p| p["value"].as_str())
+                        .and_then(|s| s.parse::<u32>().ok());
+                }
+                let d = &f["elementTypeParams"]["dim"];
+                d.as_u64()
+                    .or_else(|| d.as_str().and_then(|s| s.parse::<u64>().ok()))
+                    .map(|d| d as u32)
+            });
         let metric = v["data"]["indexes"]
             .as_array()
             .and_then(|idxs| {
@@ -432,13 +515,15 @@ impl VectorAdapter for MilvusAdapter {
                     })
             })
             .unwrap_or(DistanceMetric::Unknown);
+        // describe 不返回行数，单独查一次 count(*)（失败就当 0）
+        let count = self.count_entities(name).await.unwrap_or(0);
         Ok(Collection {
             id: name.to_string(),
             name: name.to_string(),
             description: v["data"]["description"].as_str().map(String::from),
             vector_dimension: dim,
             distance_metric: metric,
-            vector_count: v["data"]["rowCount"].as_u64().unwrap_or(0),
+            vector_count: count,
             created_at: None,
             updated_at: None,
             extra: v,
@@ -473,13 +558,8 @@ impl VectorAdapter for MilvusAdapter {
             .send()
             .await
             .map_err(|e| AdapterError::ConnectionFailed(e.to_string()))?;
-        if !resp.status().is_success() {
-            return Err(AdapterError::Backend(format!(
-                "{} {}",
-                resp.status(),
-                resp.text().await.unwrap_or_default()
-            )));
-        }
+        Self::parse(resp).await?;
+        let _ = self.flush_collection(collection).await;
         Ok(records.len() as u64)
     }
 
@@ -526,16 +606,16 @@ impl VectorAdapter for MilvusAdapter {
         pagination: Pagination,
         filter: Option<&FilterExpr>,
     ) -> Result<Page<VectorRecordSummary>, AdapterError> {
-        let expr = filter
-            .map(|f| Self::to_milvus_expr(f))
-            .unwrap_or_else(|| "1==1".to_string());
-        let body = json!({
+        let mut body = json!({
             "collectionName": collection,
-            "filter": expr,
             "outputFields": ["id", "text"],
             "limit": pagination.limit,
             "offset": pagination.offset,
         });
+        // 与 search 同理：空过滤条件、"1==1" 都会让 Milvus 的 FilterBitsNode 报错
+        if let Some(f) = filter {
+            body["filter"] = json!(Self::to_milvus_expr(f));
+        }
         let resp = self
             .auth(self.client.post(self.url("entities/query")).json(&body))
             .send()
@@ -587,13 +667,7 @@ impl VectorAdapter for MilvusAdapter {
             .send()
             .await
             .map_err(|e| AdapterError::ConnectionFailed(e.to_string()))?;
-        if !resp.status().is_success() {
-            return Err(AdapterError::Backend(format!(
-                "{} {}",
-                resp.status(),
-                resp.text().await.unwrap_or_default()
-            )));
-        }
+        Self::parse(resp).await?;
         Ok(ids.len() as u64)
     }
 
@@ -604,42 +678,49 @@ impl VectorAdapter for MilvusAdapter {
         top_k: u32,
         filter: Option<&FilterExpr>,
     ) -> Result<Vec<SearchResult>, AdapterError> {
-        let expr = filter
-            .map(|f| Self::to_milvus_expr(f))
-            .unwrap_or_else(|| "1==1".to_string());
         let collection_info = self.get_collection(collection).await.ok();
         let metric = collection_info
             .as_ref()
             .map(|c| Self::metric_type(c.distance_metric))
             .unwrap_or("COSINE");
 
-        let body = json!({
+        let mut body = json!({
             "collectionName": collection,
             "data": [vector],
             "annsField": "vector",
             "limit": top_k,
-            "filter": expr,
             "metricType": metric,
             "outputFields": ["id", "text"],
+            // Milvus 默认 Bounded 一致性，刚写入的数据可能还搜不到
+            "consistencyLevel": "Strong",
         });
-        let resp = self
-            .auth(self.client.post(self.url("search")).json(&body))
-            .send()
-            .await
-            .map_err(|e| AdapterError::ConnectionFailed(e.to_string()))?;
-        if !resp.status().is_success() {
-            return Err(AdapterError::Backend(format!(
-                "{} {}",
-                resp.status(),
-                resp.text().await.unwrap_or_default()
-            )));
+        // 没有过滤条件时不能传 filter：Milvus 对 "1==1" 这类恒真表达式在
+        // FilterBitsNode 里会内部报错。
+        if let Some(f) = filter {
+            body["filter"] = json!(Self::to_milvus_expr(f));
         }
-        let v: Value = Self::parse(resp).await?;
+        let v: Value = match self.search_once(&body).await {
+            Ok(v) => v,
+            // 集合没 load 时 Milvus 会拒绝搜索，载入后重试一次
+            Err(AdapterError::Backend(msg)) if msg.contains("not loaded") => {
+                self.load_collection(collection).await?;
+                self.search_once(&body).await?
+            }
+            Err(e) => return Err(e),
+        };
         let all_results = v["data"].as_array().cloned().unwrap_or_default();
-        let first = all_results.first().and_then(|a| a.as_array()).cloned().unwrap_or_default();
-        let mut results = Vec::with_capacity(first.len());
-        for hit in first {
-            let id = hit["id"].as_str().unwrap_or("").to_string();
+        // Milvus REST 把命中项直接放在 data 数组里；只有多向量查询才嵌套一层
+        let hits = match all_results.first() {
+            Some(first) if first.is_array() => first.as_array().cloned().unwrap_or_default(),
+            _ => all_results,
+        };
+        let mut results = Vec::with_capacity(hits.len());
+        for hit in hits {
+            let id = hit["id"]
+                .as_str()
+                .map(String::from)
+                .or_else(|| hit["id"].as_i64().map(|n| n.to_string()))
+                .unwrap_or_default();
             let score = hit["distance"].as_f64().unwrap_or(0.0) as f32;
             let text = hit["text"].as_str().map(String::from);
             let mut metadata: Metadata = HashMap::new();
