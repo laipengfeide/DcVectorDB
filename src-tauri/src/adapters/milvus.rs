@@ -75,6 +75,26 @@ impl MilvusAdapter {
         req
     }
 
+    /// 解析 REST 响应。Milvus 未启用 HTTP 接口时，9091 只会回纯文本
+    /// `404 page not found`，直接丢 JSON 解析错误会让用户无从下手。
+    async fn parse(resp: reqwest::Response) -> Result<Value, AdapterError> {
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| AdapterError::Backend(e.to_string()))?;
+        if text.trim() == "404 page not found" {
+            return Err(AdapterError::Backend(
+                "Milvus REST API 未启用：该端口只提供 /healthz 与 /metrics，/v2/vectordb/* 均返回 404。\
+                 请确认服务端 milvus.yaml 中 proxy.http.enabled 与 proxy.http.enableRestful 均为 true 后重试。"
+                    .to_string(),
+            ));
+        }
+        serde_json::from_str(&text).map_err(|e| {
+            AdapterError::Backend(format!("{status} 响应解析失败：{e}；正文：{text}"))
+        })
+    }
+
     /// Convert generic filter tree to Milvus' scalar filter expression
     /// — Milvus uses a SQL-like string (see `filter` param in search).
     fn to_milvus_expr(expr: &FilterExpr) -> String {
@@ -170,21 +190,37 @@ impl VectorAdapter for MilvusAdapter {
 
     async fn health_check(&self) -> Result<HealthCheck, AdapterError> {
         let start = Instant::now();
-        let resp = self
-            .auth(self.client.get(format!("{}/health", self.base_url)))
-            .send()
-            .await
-            .map_err(|e| AdapterError::ConnectionFailed(e.to_string()))?;
-        let latency = start.elapsed().as_millis() as u64;
+        // Milvus 2.3+ 的健康检查在根路径 `/healthz`；只有更早的 REST 网关才用
+        // `/health`，所以先探 `healthz`，遇到 404 再回退。
+        let mut status_note = String::new();
+        for path in ["healthz", "health"] {
+            let url = format!("{}/{path}", self.base_url);
+            let resp = self
+                .auth(self.client.get(&url))
+                .send()
+                .await
+                .map_err(|e| AdapterError::ConnectionFailed(e.to_string()))?;
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            if status.is_success() {
+                return Ok(HealthCheck {
+                    ok: true,
+                    latency_ms: start.elapsed().as_millis() as u64,
+                    version: None,
+                    message: Some(format!("/{path} {}", body.trim())),
+                });
+            }
+            status_note = format!("{status} {}", body.trim());
+            // 只有「路径不存在」才值得换下一个路径，其它错误直接上报。
+            if status.as_u16() != 404 {
+                break;
+            }
+        }
         Ok(HealthCheck {
-            ok: resp.status().is_success(),
-            latency_ms: latency,
+            ok: false,
+            latency_ms: start.elapsed().as_millis() as u64,
             version: None,
-            message: if resp.status().is_success() {
-                None
-            } else {
-                Some(resp.status().to_string())
-            },
+            message: Some(status_note),
         })
     }
 
@@ -195,10 +231,7 @@ impl VectorAdapter for MilvusAdapter {
             .send()
             .await
             .map_err(|e| AdapterError::ConnectionFailed(e.to_string()))?;
-        let v: Value = resp
-            .json()
-            .await
-            .map_err(|e| AdapterError::Backend(e.to_string()))?;
+        let v: Value = Self::parse(resp).await?;
         let names: Vec<String> = v["data"]["collectionNames"]
             .as_array()
             .map(|v| v.as_slice())
@@ -320,10 +353,7 @@ impl VectorAdapter for MilvusAdapter {
         if resp.status() == 404 {
             return Err(AdapterError::CollectionNotFound(name.to_string()));
         }
-        let v: Value = resp
-            .json()
-            .await
-            .map_err(|e| AdapterError::Backend(e.to_string()))?;
+        let v: Value = Self::parse(resp).await?;
         let schema = &v["data"]["schema"];
         let dim = schema["fields"]
             .as_array()
@@ -413,10 +443,7 @@ impl VectorAdapter for MilvusAdapter {
             .send()
             .await
             .map_err(|e| AdapterError::ConnectionFailed(e.to_string()))?;
-        let v: Value = resp
-            .json()
-            .await
-            .map_err(|e| AdapterError::Backend(e.to_string()))?;
+        let v: Value = Self::parse(resp).await?;
         let rows = v["data"].as_array().cloned().unwrap_or_default();
         let row = rows.first().ok_or_else(|| AdapterError::VectorNotFound(id.clone()))?;
         let vector: Vec<f32> = row["vector"]
@@ -459,10 +486,7 @@ impl VectorAdapter for MilvusAdapter {
             .send()
             .await
             .map_err(|e| AdapterError::ConnectionFailed(e.to_string()))?;
-        let v: Value = resp
-            .json()
-            .await
-            .map_err(|e| AdapterError::Backend(e.to_string()))?;
+        let v: Value = Self::parse(resp).await?;
         let rows = v["data"].as_array().cloned().unwrap_or_default();
         let mut items = Vec::with_capacity(rows.len());
         for row in rows {
@@ -555,10 +579,7 @@ impl VectorAdapter for MilvusAdapter {
                 resp.text().await.unwrap_or_default()
             )));
         }
-        let v: Value = resp
-            .json()
-            .await
-            .map_err(|e| AdapterError::Backend(e.to_string()))?;
+        let v: Value = Self::parse(resp).await?;
         let all_results = v["data"].as_array().cloned().unwrap_or_default();
         let first = all_results.first().and_then(|a| a.as_array()).cloned().unwrap_or_default();
         let mut results = Vec::with_capacity(first.len());
