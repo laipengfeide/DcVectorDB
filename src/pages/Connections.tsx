@@ -24,6 +24,39 @@ function uid() {
   return Math.random().toString(36).slice(2, 10);
 }
 
+/** 各后端的默认地址，切换适配器时据此改写端口。 */
+const ADAPTER_DEFAULT_URI: Record<string, string> = {
+  chroma: "http://localhost:8000",
+  qdrant: "http://localhost:6333",
+  milvus: "http://localhost:9091",
+  pgvector: "http://localhost:8080",
+};
+
+/**
+ * 把 URI 的端口换成目标适配器的默认端口，host 与是否带 scheme 保持原样。
+ * 空 URI 直接用该适配器的默认地址。
+ */
+function withDefaultPort(uri: string, defaultUri?: string): string {
+  if (!defaultUri) return uri;
+  const port = defaultUri.split(":")[2]?.replace(/\/.*$/, "") ?? "";
+  const raw = uri.trim();
+  if (!raw) return defaultUri;
+
+  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw);
+  try {
+    const u = new URL(hasScheme ? raw : `http://${raw}`);
+    if (!port) {
+      u.port = "";
+    } else {
+      u.port = port;
+    }
+    const out = u.toString().replace(/\/$/, "");
+    return hasScheme ? out : out.replace(/^http:\/\//i, "");
+  } catch {
+    return raw;
+  }
+}
+
 export default function ConnectionsPage({ onSelect, activeId }: Props) {
   const { t } = useI18n();
   const [conns, setConns] = useState<ConnectionConfig[]>([]);
@@ -237,17 +270,19 @@ function ConnectionForm({
       id: uid(),
       name: "",
       adapter: adapters[0]?.name ?? "chroma",
-      uri: "http://localhost:8000",
+      uri: ADAPTER_DEFAULT_URI[adapters[0]?.name ?? "chroma"] ?? "",
       api_key: undefined,
       database: undefined,
     }
   );
 
-  const adapterHint: Record<string, string> = {
-    chroma: "http://localhost:8000",
-    qdrant: "http://localhost:6333",
-    milvus: "http://localhost:9091",
-    pgvector: "http://localhost:8080"
+  // 切换适配器时只换端口，保留用户已填的 host（多数人主机不变、端口不同）。
+  const switchAdapter = (next: string) => {
+    setForm({
+      ...form,
+      adapter: next,
+      uri: withDefaultPort(form.uri, ADAPTER_DEFAULT_URI[next]),
+    });
   };
 
   return (
@@ -271,13 +306,7 @@ function ConnectionForm({
               <label>{t("form.adapter")}</label>
               <select
                 value={form.adapter}
-                onChange={(e) =>
-                  setForm({
-                    ...form,
-                    adapter: e.target.value,
-                    uri: form.uri || adapterHint[e.target.value] || "",
-                  })
-                }
+                onChange={(e) => switchAdapter(e.target.value)}
               >
                 {adapters.map((a) => (
                   <option key={a.name} value={a.name}>
@@ -293,7 +322,7 @@ function ConnectionForm({
               <input
                 className="mono"
                 value={form.uri}
-                placeholder={adapterHint[form.adapter]}
+                placeholder={ADAPTER_DEFAULT_URI[form.adapter]}
                 onChange={(e) => setForm({ ...form, uri: e.target.value })}
               />
             </div>
