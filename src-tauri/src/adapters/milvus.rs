@@ -45,6 +45,7 @@ impl AdapterFactory for MilvusFactory {
             .map_err(|e| AdapterError::ConnectionFailed(e.to_string()))?;
         Ok(Arc::new(MilvusAdapter {
             base_url: normalize_base(&config.uri),
+            health_uri: config.health_uri.clone().map(|h| normalize_base(&h)),
             token: config.api_key.clone(),
             database: config
                 .database
@@ -57,9 +58,28 @@ impl AdapterFactory for MilvusFactory {
 
 pub struct MilvusAdapter {
     base_url: String,
+    /// 健康检查地址；Milvus 的 /healthz 通常在 9091，业务 REST 接口在 19530。
+    health_uri: Option<String>,
     token: Option<String>,
     database: String,
     client: reqwest::Client,
+}
+
+/// 把 URL 的端口替换成 `port`，主机与路径保持不变。
+fn swap_port(uri: &str, port: u16) -> String {
+    let base = uri.trim_end_matches('/');
+    match base.find("://") {
+        Some(idx) => {
+            let (scheme, rest) = base.split_at(idx + 3);
+            let (host_port, path) = match rest.find('/') {
+                Some(i) => (&rest[..i], &rest[i..]),
+                None => (rest, ""),
+            };
+            let host = host_port.split(':').next().unwrap_or(host_port);
+            format!("{scheme}{host}:{port}{path}")
+        }
+        None => format!("{base}:{port}"),
+    }
 }
 
 impl MilvusAdapter {
@@ -85,8 +105,8 @@ impl MilvusAdapter {
             .map_err(|e| AdapterError::Backend(e.to_string()))?;
         if text.trim() == "404 page not found" {
             return Err(AdapterError::Backend(
-                "Milvus REST API 未启用：该端口只提供 /healthz 与 /metrics，/v2/vectordb/* 均返回 404。\
-                 请确认服务端 milvus.yaml 中 proxy.http.enabled 与 proxy.http.enableRestful 均为 true 后重试。"
+                "Milvus 业务接口不在这个端口：/v2/vectordb/* 返回 404。Milvus 通常把 REST API 放在 19530，\
+                 而 /healthz 在 9091。请把连接地址改成 19530，健康检查地址填 9091。"
                     .to_string(),
             ));
         }
@@ -190,37 +210,72 @@ impl VectorAdapter for MilvusAdapter {
 
     async fn health_check(&self) -> Result<HealthCheck, AdapterError> {
         let start = Instant::now();
-        // Milvus 2.3+ 的健康检查在根路径 `/healthz`；只有更早的 REST 网关才用
-        // `/health`，所以先探 `healthz`，遇到 404 再回退。
-        let mut status_note = String::new();
-        for path in ["healthz", "health"] {
-            let url = format!("{}/{path}", self.base_url);
-            let resp = self
-                .auth(self.client.get(&url))
-                .send()
-                .await
-                .map_err(|e| AdapterError::ConnectionFailed(e.to_string()))?;
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            if status.is_success() {
+        // Milvus 的端口分工不唯一：常见部署里 REST 业务接口在 19530，
+        // /healthz 只在 9091 上有。依次尝试显式配置的地址、9091、业务地址。
+        let mut bases: Vec<String> = Vec::new();
+        if let Some(h) = &self.health_uri {
+            bases.push(h.clone());
+        }
+        let alt = swap_port(&self.base_url, 9091);
+        if alt != self.base_url {
+            bases.push(alt);
+        }
+        bases.push(self.base_url.clone());
+
+        let mut last = String::new();
+        for base in &bases {
+            for path in ["healthz", "health"] {
+                let url = format!("{}/{path}", base.trim_end_matches('/'));
+                let resp = self.auth(self.client.get(&url)).send().await;
+                match resp {
+                    Ok(r) => {
+                        let status = r.status();
+                        let body = r.text().await.unwrap_or_default();
+                        if status.is_success() {
+                            return Ok(HealthCheck {
+                                ok: true,
+                                latency_ms: start.elapsed().as_millis() as u64,
+                                version: None,
+                                message: Some(format!("{url} {}", body.trim())),
+                            });
+                        }
+                        last = format!("{url} -> {status}");
+                        if status.as_u16() != 404 {
+                            break;
+                        }
+                    }
+                    Err(e) => last = format!("{url} -> {e}"),
+                }
+            }
+        }
+
+        // 所有健康端点都不通时，退一步看业务接口：有些部署没暴露 /healthz，
+        // 但 /v2/vectordb/* 可用，这同样说明服务是活的。
+        let probe = self.url("collections/list");
+        if let Ok(r) = self
+            .auth(self.client.post(&probe))
+            .json(&json!({}))
+            .send()
+            .await
+        {
+            let status = r.status();
+            let body = r.text().await.unwrap_or_default();
+            if status.is_success() && body.contains("\"code\":0") {
                 return Ok(HealthCheck {
                     ok: true,
                     latency_ms: start.elapsed().as_millis() as u64,
                     version: None,
-                    message: Some(format!("/{path} {}", body.trim())),
+                    message: Some(format!("{probe} (rest api)")),
                 });
             }
-            status_note = format!("{status} {}", body.trim());
-            // 只有「路径不存在」才值得换下一个路径，其它错误直接上报。
-            if status.as_u16() != 404 {
-                break;
-            }
+            last = format!("{probe} -> {status}");
         }
+
         Ok(HealthCheck {
             ok: false,
             latency_ms: start.elapsed().as_millis() as u64,
             version: None,
-            message: Some(status_note),
+            message: Some(last),
         })
     }
 

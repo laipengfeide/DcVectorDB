@@ -128,6 +128,10 @@ pub struct ConnectionConfig {
     pub uri: String,
     pub api_key: Option<String>,
     pub database: Option<String>,
+    /// 可选的健康检查地址。Milvus 的业务 REST 接口在 19530，而 /healthz 在
+    /// 9091，两个端口对不上，所以单独给一个地址。
+    #[serde(default)]
+    pub health_uri: Option<String>,
     #[serde(default)]
     pub extra: serde_json::Value,
 }

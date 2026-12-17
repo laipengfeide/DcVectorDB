@@ -49,6 +49,8 @@ export interface ConnectionConfig {
   uri: string;
   api_key?: string;
   database?: string;
+  /** 可选健康检查地址（Milvus 的 /healthz 在 9091，业务接口在 19530）。 */
+  health_uri?: string;
   extra?: Record<string, unknown>;
 }
 

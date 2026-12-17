@@ -28,9 +28,17 @@ function uid() {
 const ADAPTER_DEFAULT_URI: Record<string, string> = {
   chroma: "http://localhost:8000",
   qdrant: "http://localhost:6333",
-  milvus: "http://localhost:9091",
+  // Milvus 的业务 REST 接口在 19530，健康检查 /healthz 另外在 9091
+  milvus: "http://localhost:19530",
   pgvector: "http://localhost:8080",
 };
+
+/** Milvus 需要单独的健康检查地址（9091），其它后端留空由适配器自己推导。 */
+function defaultHealthUri(adapter: string, uri: string): string | undefined {
+  return adapter === "milvus"
+    ? withDefaultPort(uri, "http://localhost:9091")
+    : undefined;
+}
 
 /**
  * 把 URI 的端口换成目标适配器的默认端口，host 与是否带 scheme 保持原样。
@@ -265,23 +273,28 @@ function ConnectionForm({
   onCancel: () => void;
 }) {
   const { t } = useI18n();
+  const initAdapter = adapters[0]?.name ?? "chroma";
+  const initUri = ADAPTER_DEFAULT_URI[initAdapter] ?? "";
   const [form, setForm] = useState<ConnectionConfig>(
     initial ?? {
       id: uid(),
       name: "",
-      adapter: adapters[0]?.name ?? "chroma",
-      uri: ADAPTER_DEFAULT_URI[adapters[0]?.name ?? "chroma"] ?? "",
+      adapter: initAdapter,
+      uri: initUri,
       api_key: undefined,
       database: undefined,
+      health_uri: defaultHealthUri(initAdapter, initUri),
     }
   );
 
   // 切换适配器时只换端口，保留用户已填的 host（多数人主机不变、端口不同）。
   const switchAdapter = (next: string) => {
+    const uri = withDefaultPort(form.uri, ADAPTER_DEFAULT_URI[next]);
     setForm({
       ...form,
       adapter: next,
-      uri: withDefaultPort(form.uri, ADAPTER_DEFAULT_URI[next]),
+      uri,
+      health_uri: defaultHealthUri(next, uri),
     });
   };
 
@@ -323,9 +336,37 @@ function ConnectionForm({
                 className="mono"
                 value={form.uri}
                 placeholder={ADAPTER_DEFAULT_URI[form.adapter]}
-                onChange={(e) => setForm({ ...form, uri: e.target.value })}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    uri: e.target.value,
+                    health_uri:
+                      form.adapter === "milvus"
+                        ? withDefaultPort(e.target.value, "http://localhost:9091")
+                        : undefined,
+                  })
+                }
               />
+              <div className="hint">
+                {form.adapter === "milvus"
+                  ? t("form.uriHintMilvus")
+                  : t("form.uriHint")}
+              </div>
             </div>
+            {form.adapter === "milvus" && (
+              <div className="form-field">
+                <label>{t("form.healthUri")}</label>
+                <input
+                  className="mono"
+                  value={form.health_uri ?? ""}
+                  placeholder="http://localhost:9091"
+                  onChange={(e) =>
+                    setForm({ ...form, health_uri: e.target.value || undefined })
+                  }
+                />
+                <div className="hint">{t("form.healthUriHint")}</div>
+              </div>
+            )}
           </div>
           <div className="form-row">
             <div className="form-field">
