@@ -82,6 +82,10 @@ export default function SearchPage({ connectionId, onPick, initialCollection }: 
     setLoading(true);
     setErr(null);
     setResults([]);
+    if (!activeColl) {
+      setErr(t("search.noCollection"));
+      return;
+    }
     try {
       let vector: number[] = [];
 

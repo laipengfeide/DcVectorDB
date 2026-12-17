@@ -126,6 +126,7 @@ const en: Record<string, string> = {
   "search.badVector": "Please paste a comma-separated vector (e.g. `0.12, -0.03, …`)",
   "search.badText": "Please type something to search for.",
   "search.noModel": "Please pick an embedding model first.",
+  "search.noCollection": "No collection selected. Pick one above (if the list is empty, the backend could not be queried).",
   "search.dimMismatch":
     "Dimension mismatch: collection \"{coll}\" uses {collDim} dims, but model \"{model}\" outputs {modelDim} dims. Pick a collection built with this model, or choose another model.",
   "search.select": "Select…",
@@ -289,6 +290,7 @@ const zh: Record<string, string> = {
   "search.badVector": "请粘贴以逗号分隔的向量（例如 `0.12, -0.03, ……`）",
   "search.badText": "请输入要检索的内容。",
   "search.noModel": "请先选择一个嵌入模型。",
+  "search.noCollection": "请先选择目标集合。若上方下拉是空的，说明后端连不上，无法读取集合列表。",
   "search.dimMismatch":
     "维度不匹配：集合「{coll}」是 {collDim} 维，而模型「{model}」输出 {modelDim} 维。请改用与该模型一致的集合，或换一个模型。",
   "search.select": "请选择…",
